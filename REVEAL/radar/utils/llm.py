@@ -7,9 +7,21 @@ from tenacity import (
     retry,
     stop_after_attempt,
     wait_random_exponential,
-    retry_if_exception_type,
+    retry_if_exception,
 )
-from openai import AsyncOpenAI, RateLimitError, APIError, APITimeoutError
+from openai import APIConnectionError, APIStatusError, AsyncOpenAI
+
+
+def _is_transient_error(error: BaseException) -> bool:
+    # APITimeoutError is a subclass of APIConnectionError.
+    if isinstance(error, APIConnectionError):
+        return True
+    if not isinstance(error, APIStatusError):
+        return False
+    if error.response.headers.get("x-should-retry") == "false":
+        return False
+    return error.status_code in (408, 409, 429) or 500 <= error.status_code < 600
+
 
 class AsyncLLMEngine:
     def __init__(
@@ -29,12 +41,13 @@ class AsyncLLMEngine:
             api_key=final_api_key,
             base_url=base_url,
             timeout=120.0,
+            max_retries=0,  # Tenacity owns the per-input attempt budget.
         )
 
     @retry(
         wait=wait_random_exponential(min=2, max=60),
         stop=stop_after_attempt(8),
-        retry=retry_if_exception_type((RateLimitError, APIError, APITimeoutError))
+        retry=retry_if_exception(_is_transient_error),
     )
     async def _generate_single(
         self, 
